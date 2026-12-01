@@ -1,0 +1,4 @@
+# Build products never enter git: every source is regenerated at SRPM time.
+*.rpm
+*.src.rpm
+tmp/
