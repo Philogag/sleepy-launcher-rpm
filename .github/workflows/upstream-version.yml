@@ -1,0 +1,134 @@
+name: Upstream version check
+
+# Checks whether the upstream project published a new release and, if so, bumps
+# the spec and opens a pull request that this workflow then merges itself.
+#
+# Deliberately no build verification: the pull request only touches
+# Version/Release/%changelog, and the resulting COPR build is the safety net.
+on:
+  schedule:
+    # Daily, off the top of the hour to avoid GitHub's scheduling spikes.
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+# Never let two runs race on the same branch or pull request.
+concurrency:
+  group: upstream-version
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: an-anime-team/sleepy-launcher
+  SPEC: sleepy-launcher.spec
+  # Changelog identity; must match the existing %changelog entries.
+  MAINTAINER: philogag <[EMAIL_REDACTED]>
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine upstream and packaged versions
+        id: versions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          release="$RUNNER_TEMP/release.json"
+          gh api "repos/$UPSTREAM_REPO/releases/latest" >"$release"
+
+          upstream=$(jq -r '.tag_name' "$release")
+          upstream=${upstream#v}
+          [[ "$upstream" =~ ^[0-9]+(\.[0-9]+)*$ ]] \
+            || { echo "unexpected upstream tag: '$upstream'" >&2; exit 1; }
+
+          current=$(sed -n 's/^Version:[[:space:]]*//p' "$SPEC")
+          [[ -n "$current" ]] || { echo "cannot read Version from $SPEC" >&2; exit 1; }
+
+          echo "packaged $current, upstream $upstream"
+          echo "current=$current" >>"$GITHUB_OUTPUT"
+          echo "version=$upstream" >>"$GITHUB_OUTPUT"
+
+          # Only move forward; a newer packaged version means this repository is
+          # ahead of the release feed (or the feed lags) and is left alone.
+          if [[ "$upstream" == "$current" ]]; then
+            echo "update=false" >>"$GITHUB_OUTPUT"
+          elif [[ "$(printf '%s\n%s\n' "$current" "$upstream" | sort -V | tail -n1)" == "$upstream" ]]; then
+            echo "update=true" >>"$GITHUB_OUTPUT"
+          else
+            echo "update=false" >>"$GITHUB_OUTPUT"
+            echo "::warning::upstream $upstream is older than packaged $current"
+          fi
+
+          # The pull request body: a pointer to the release plus its notes.
+          {
+            echo "Bump sleepy-launcher to \`$upstream\`."
+            echo
+            echo "Upstream release: https://github.com/$UPSTREAM_REPO/releases/tag/$upstream"
+            echo
+            jq -r '.body // "" | select(length > 0)' "$release" || true
+            echo
+            echo "---"
+            echo "Opened and merged automatically by \`.github/workflows/upstream-version.yml\`."
+          } >"$RUNNER_TEMP/pr-body.md"
+
+      - name: Stop when the package is current
+        if: steps.versions.outputs.update == 'false'
+        run: echo "Already packaging ${{ steps.versions.outputs.current }}, nothing to do."
+
+      - name: Bump the spec
+        if: steps.versions.outputs.update == 'true'
+        env:
+          VERSION: ${{ steps.versions.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          # Start from a clean release history: a new upstream version always
+          # begins at Release 1, whatever the previous entry said.
+          sed -i -E "s/^Version:[[:space:]]*.*/Version:        ${VERSION}/" "$SPEC"
+          sed -i -E 's/^Release:[[:space:]]*.*/Release:        1%{?dist}/' "$SPEC"
+
+          # The header goes directly below %changelog, above the previous entry.
+          entry=$(printf '* %s %s - %s-1\n- Update to %s.\n' \
+            "$(LC_ALL=C date -u '+%a %b %d %Y')" "$MAINTAINER" "$VERSION" "$VERSION")
+
+          awk -v entry="$entry" '
+            { print }
+            /^%changelog[[:space:]]*$/ && !inserted { print entry; inserted = 1 }
+            END { if (!inserted) { print "%changelog"; print entry } }
+          ' "$SPEC" >"$SPEC.new"
+          mv "$SPEC.new" "$SPEC"
+
+          git diff --stat
+          sed -n '/^%changelog/,+4p' "$SPEC"
+
+      - name: Open the pull request
+        id: pr
+        if: steps.versions.outputs.update == 'true'
+        uses: peter-evans/create-pull-request@v6
+        with:
+          token: ${{ github.token }}
+          branch: upstream-${{ steps.versions.outputs.version }}
+          title: Update to ${{ steps.versions.outputs.version }}
+          commit-message: Update to ${{ steps.versions.outputs.version }}
+          body-path: ${{ runner.temp }}/pr-body.md
+          delete-branch: true
+
+      - name: Merge the pull request
+        if: steps.versions.outputs.update == 'true' && steps.pr.outputs.pull-request-number
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ steps.pr.outputs.pull-request-number }}
+        run: |
+          set -euo pipefail
+
+          # Prefer auto-merge so the merge still waits for any branch protection
+          # added later; repositories without auto-merge enabled fall back to
+          # merging immediately. Both are squash merges.
+          gh pr merge "$PR" --squash --auto --delete-branch \
+            || gh pr merge "$PR" --squash --delete-branch
